@@ -8,6 +8,7 @@ import {
   escHtml,
   safeBaseUrl,
   safeHttpUrl,
+  safeJsonForScript,
   uiFmtDate,
   uiFmtNum,
   uiGradeBadgeClass,
@@ -32,8 +33,12 @@ function crBotStatusPill(status) {
   return '<span class="cr-pill cr-pill-slate">Unspecified</span>';
 }
 
-export function renderReportPage({ baseUrl, scan, history = [], isPrint = false } = {}) {
+export function renderReportPage({ baseUrl, scan, history = [], isPrint = false, settings = {}, turnstileSiteKey = '' } = {}) {
   const safeBase = safeBaseUrl(baseUrl);
+  const tsSiteKey = !isPrint ? String(turnstileSiteKey || '').trim() : '';
+  const extraHeadHtml = tsSiteKey
+    ? '<script src="https://challenges.cloudflare.com/turnstile/v0/api.js?render=explicit" async defer></script>'
+    : '';
   const s = uiNormalizeScan(scan);
   if (!s) {
     return crRenderLayout({
@@ -207,6 +212,7 @@ export function renderReportPage({ baseUrl, scan, history = [], isPrint = false 
         <a href="/pricing" class="cr-btn cr-btn-ghost-light cr-btn-sm">Monitor Daily</a>
       </div>
     </div>
+    ${tsSiteKey ? `<div id="crTurnstileReport" class="cr-no-print" data-sitekey="${escAttr(tsSiteKey)}" style="margin-top:12px;display:flex;justify-content:flex-end"></div>` : ''}
     <div id="crRescanMsg" class="cr-alert cr-alert-info cr-hidden cr-no-print" role="status"></div>
   </div>
 </section>
@@ -324,19 +330,83 @@ ${historyHtml}
   });
   var rescan = document.getElementById('crRescanBtn');
   var rMsg = document.getElementById('crRescanMsg');
+  var rTsSiteKey = ${safeJsonForScript(tsSiteKey)};
+  var rTsWidgetId = null;
+  var rTsToken = '';
+
+  function rInitTurnstile() {
+    if (!rTsSiteKey) return;
+    var el = document.getElementById('crTurnstileReport');
+    if (!el) return;
+    var tries = 0;
+    function tryRender() {
+      if (rTsWidgetId !== null) return;
+      if (window.turnstile && typeof window.turnstile.render === 'function') {
+        rTsWidgetId = window.turnstile.render('#crTurnstileReport', {
+          sitekey: rTsSiteKey,
+          action: 'scan',
+          theme: 'dark',
+          callback: function (tok) { rTsToken = tok || ''; },
+          'expired-callback': function () { rTsToken = ''; },
+          'error-callback': function () { rTsToken = ''; }
+        });
+        return;
+      }
+      if (++tries < 84) setTimeout(tryRender, 120);
+    }
+    tryRender();
+  }
+  function rWaitForToken(maxMs) {
+    return new Promise(function (resolve) {
+      if (rTsToken) { resolve(rTsToken); return; }
+      var waited = 0;
+      var step = 150;
+      function poll() {
+        if (rTsToken || waited >= maxMs) { resolve(rTsToken); return; }
+        waited += step;
+        setTimeout(poll, step);
+      }
+      setTimeout(poll, step);
+    });
+  }
+  function rResetTurnstile() {
+    if (!rTsSiteKey) return;
+    rTsToken = '';
+    if (window.turnstile && rTsWidgetId !== null) {
+      try { window.turnstile.reset(rTsWidgetId); } catch (e) {}
+    }
+  }
+  rInitTurnstile();
+
   if (rescan) {
     rescan.addEventListener('click', async function () {
       var target = rescan.getAttribute('data-rescan-url');
+      var usedTs = false;
       rescan.disabled = true;
       rescan.textContent = 'Scanning...';
       rMsg.classList.remove('cr-hidden', 'cr-alert-err', 'cr-alert-ok');
       rMsg.classList.add('cr-alert-info');
       rMsg.textContent = 'Running a fresh live scan...';
       try {
+        var payload = { url: target };
+        if (rTsSiteKey) {
+          usedTs = true;
+          rInitTurnstile();
+          var tok = await rWaitForToken(3000);
+          if (!tok) {
+            rMsg.classList.remove('cr-alert-info');
+            rMsg.classList.add('cr-alert-err');
+            rMsg.textContent = 'Please complete the human verification check and try again.';
+            rescan.disabled = false;
+            rescan.textContent = 'Re-scan Live';
+            return;
+          }
+          payload.turnstileToken = tok;
+        }
         var res = await fetch('/api/v1/scan', {
           method: 'POST',
           headers: { 'Content-Type': 'application/json' },
-          body: JSON.stringify({ url: target })
+          body: JSON.stringify(payload)
         });
         var data = await res.json().catch(function () { return {}; });
         if (!res.ok) {
@@ -357,6 +427,8 @@ ${historyHtml}
         rMsg.textContent = 'Network error while re-scanning.';
         rescan.disabled = false;
         rescan.textContent = 'Re-scan Live';
+      } finally {
+        if (usedTs) rResetTurnstile();
       }
     });
   }
@@ -373,6 +445,7 @@ ${historyHtml}
     activeNav: 'directory',
     isPrint,
     noIndex: Boolean(isPrint),
+    extraHeadHtml,
     bodyHtml,
     scriptJs,
   });

@@ -201,6 +201,8 @@ export async function upsertSettings(db, entries) {
     "checkout_url_pro_cis",
     "checkout_url_agency_cis",
     "announcement_banner",
+    "anon_daily_cap",
+    "require_turnstile_all",
   ]);
   const updated = {};
   for (const [key, val] of Object.entries(entries || {})) {
@@ -563,4 +565,39 @@ export async function listRecentWebhookEvents(db, limit = 25) {
     .bind(safeLimit)
     .all();
   return res?.results || [];
+}
+
+export async function consumeDailyQuota(db, { bucket, day, limit }) {
+  const safeLimit = Math.max(0, Math.floor(Number(limit) || 0));
+  const existing = await db
+    .prepare(`SELECT count FROM rate_limits WHERE bucket = ? AND day = ?`)
+    .bind(bucket, day)
+    .first();
+  const current = Number(existing?.count || 0);
+  if (current >= safeLimit) {
+    return { allowed: false, count: current, remaining: 0 };
+  }
+  const updated = await db
+    .prepare(
+      `INSERT INTO rate_limits (bucket, day, count)
+       VALUES (?, ?, 1)
+       ON CONFLICT(bucket, day) DO UPDATE SET count = count + 1
+       RETURNING count`
+    )
+    .bind(bucket, day)
+    .first();
+  const next = Number(updated?.count ?? current + 1);
+  return {
+    allowed: next <= safeLimit,
+    count: next,
+    remaining: Math.max(0, safeLimit - next),
+  };
+}
+
+export async function pruneOldRateLimits(db, cutoffDay) {
+  const res = await db
+    .prepare(`DELETE FROM rate_limits WHERE day < ?`)
+    .bind(cutoffDay)
+    .run();
+  return Number(res?.meta?.changes ?? res?.changes ?? 0);
 }

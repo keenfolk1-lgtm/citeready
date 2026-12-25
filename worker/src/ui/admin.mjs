@@ -172,7 +172,9 @@ export function renderAdminPage({ baseUrl } = {}) {
     { key: 'checkout_url_pro_cis', label: 'Pro CIS Checkout URL (Lava.top / YooKassa / Tribute)' },
     { key: 'checkout_url_agency_global', label: 'Agency Global Checkout URL' },
     { key: 'checkout_url_agency_cis', label: 'Agency CIS Checkout URL' },
-    { key: 'announcement_banner', label: 'Optional Homepage Banner Text' }
+    { key: 'announcement_banner', label: 'Optional Homepage Banner Text' },
+    { key: 'anon_daily_cap', label: 'Global Anon Daily Scan Cap (default 1500)' },
+    { key: 'require_turnstile_all', label: 'Force Turnstile on CLI/API anon scans (true/false)' }
   ];
 
   function esc(v) {

@@ -16,7 +16,9 @@ import {
 } from "./ui/index.mjs";
 import { normalizeAndValidateUrl, validateWebhookUrl } from "./engine/ssrf.mjs";
 import { scanSite } from "./engine/scanner.mjs";
+import { parseExpectedHostnames, verifyTurnstileToken } from "./engine/turnstile.mjs";
 import {
+  consumeDailyQuota,
   countMonitorsByKeyHash,
   createMonitor,
   currentMonthKey,
@@ -51,8 +53,33 @@ import {
 import { runScheduledMonitors } from "./cron.mjs";
 
 const FREE_DAILY_SCAN_LIMIT = 5;
-const BADGE_CACHE_TTL_SEC = 3600;
-const RATE_LIMIT_TTL_SEC = 86400;
+const DEFAULT_ANON_DAILY_CAP = 1500;
+const ANON_DEDUPE_WINDOW_MS = 300_000;
+const BADGE_CACHE_CONTROL =
+  "public, max-age=3600, s-maxage=3600, stale-while-revalidate=86400";
+
+function getTurnstileSiteKey(env) {
+  return env?.TURNSTILE_SITE_KEY && env?.TURNSTILE_SECRET
+    ? String(env.TURNSTILE_SITE_KEY)
+    : "";
+}
+
+function getClientIp(request) {
+  return (
+    request.headers.get("CF-Connecting-IP") ||
+    request.headers.get("X-Forwarded-For")?.split(",")[0]?.trim() ||
+    "unknown"
+  );
+}
+
+function parseAnonDailyCap(rawValue) {
+  if (rawValue === undefined || rawValue === null || String(rawValue).trim() === "") {
+    return DEFAULT_ANON_DAILY_CAP;
+  }
+  const parsed = parseInt(String(rawValue), 10);
+  if (!Number.isFinite(parsed) || parsed < 0) return DEFAULT_ANON_DAILY_CAP;
+  return Math.min(50000, parsed);
+}
 
 function getBaseUrl(request, env) {
   if (env?.PUBLIC_BASE_URL) {
@@ -190,24 +217,45 @@ function verifyAdminRequest(request, env) {
   return { ok: true };
 }
 
-async function checkIpRateLimit(request, env) {
-  if (!env?.KV) {
-    return { allowed: true, remaining: FREE_DAILY_SCAN_LIMIT, count: 0 };
-  }
-  const ip =
-    request.headers.get("CF-Connecting-IP") ||
-    request.headers.get("X-Forwarded-For")?.split(",")[0]?.trim() ||
-    "unknown";
+async function checkAnonymousQuotas(request, env, settings) {
+  const ip = getClientIp(request);
   const day = new Date().toISOString().slice(0, 10);
   const ipHash = (await sha256Hex(`citeready:${ip}:${day}`)).slice(0, 24);
-  const kvKey = `cr:rl:${ipHash}:${day}`;
-  const current = Number((await env.KV.get(kvKey)) || "0");
-  if (current >= FREE_DAILY_SCAN_LIMIT) {
-    return { allowed: false, remaining: 0, count: current };
+  const ipQuota = await consumeDailyQuota(env.DB, {
+    bucket: `ip:${ipHash}`,
+    day,
+    limit: FREE_DAILY_SCAN_LIMIT,
+  });
+  if (!ipQuota.allowed) {
+    return {
+      allowed: false,
+      reason: "ip",
+      remaining: 0,
+      count: ipQuota.count,
+      limit: FREE_DAILY_SCAN_LIMIT,
+    };
   }
-  const next = current + 1;
-  await env.KV.put(kvKey, String(next), { expirationTtl: RATE_LIMIT_TTL_SEC });
-  return { allowed: true, remaining: FREE_DAILY_SCAN_LIMIT - next, count: next };
+  const globalCap = parseAnonDailyCap(settings?.anon_daily_cap);
+  const globalQuota = await consumeDailyQuota(env.DB, {
+    bucket: "__global__",
+    day,
+    limit: globalCap,
+  });
+  if (!globalQuota.allowed) {
+    return {
+      allowed: false,
+      reason: "global",
+      remaining: 0,
+      count: globalQuota.count,
+      limit: globalCap,
+    };
+  }
+  return {
+    allowed: true,
+    remaining: ipQuota.remaining,
+    count: ipQuota.count,
+    limit: FREE_DAILY_SCAN_LIMIT,
+  };
 }
 
 function makeInternalFetch(env, ctx) {
@@ -287,36 +335,59 @@ export async function handleRequest(request, env, ctx = {}, opts = {}) {
     });
   }
 
-  // --- Live SVG Badge (KV cached 1h) ---
+  // --- Live SVG Badge (zero KV writes, D1 + ETag/304 + Edge Cache API) ---
   const badgeMatch = path.match(/^\/badge\/([^/]+)\.svg$/i);
   if (method === "GET" && badgeMatch) {
     const domain = safeDecode(badgeMatch[1]).toLowerCase().replace(/^www\./, "");
     if (!domain) return textResponse("Invalid domain", "text/plain; charset=utf-8", 400);
-    const cacheKey = `cr:badge:${domain}`;
-    if (env?.KV) {
-      const cached = await env.KV.get(cacheKey);
-      if (cached) {
-        return textResponse(cached, "image/svg+xml; charset=utf-8", 200, {
-          cacheControl: `public, max-age=${BADGE_CACHE_TTL_SEC}`,
-          allowFraming: true,
-          publicCors: true,
-        });
+    const ifNoneMatch = request.headers.get("If-None-Match") || "";
+    const cacheReq = new Request(request.url, { method: "GET" });
+    let edgeCache = null;
+    try {
+      edgeCache = typeof caches !== "undefined" && caches?.default ? caches.default : null;
+      if (edgeCache && !ifNoneMatch) {
+        const cachedResp = await edgeCache.match(cacheReq);
+        if (cachedResp) return cachedResp;
       }
+    } catch {
+      edgeCache = null;
     }
+
     const scan = env?.DB ? await getLatestScanByDomain(env.DB, domain) : null;
+    const scoreTag = scan ? scan.score : "unscanned";
+    const tsTag = scan ? String(scan.scannedAt || "").replace(/[^a-zA-Z0-9]/g, "") : "0";
+    const etag = `W/"cr-${domain}-${scoreTag}-${tsTag}"`;
+
+    const badgeHeaders = withSecurityHeaders(
+      {
+        "Content-Type": "image/svg+xml; charset=utf-8",
+        "Cache-Control": BADGE_CACHE_CONTROL,
+        ETag: etag,
+        "Access-Control-Allow-Origin": "*",
+      },
+      { allowFraming: true }
+    );
+
+    if (ifNoneMatch && (ifNoneMatch === etag || ifNoneMatch.split(",").map((s) => s.trim()).includes(etag))) {
+      return new Response(null, { status: 304, headers: badgeHeaders });
+    }
+
     const svg = renderBadgeSvg({
       domain,
       score: scan ? scan.score : null,
       grade: scan ? scan.grade : "—",
     });
-    if (env?.KV) {
-      await env.KV.put(cacheKey, svg, { expirationTtl: BADGE_CACHE_TTL_SEC });
+    const resp = new Response(svg, { status: 200, headers: badgeHeaders });
+    if (edgeCache) {
+      try {
+        const putTask = edgeCache.put(cacheReq, resp.clone());
+        if (ctx && typeof ctx.waitUntil === "function") ctx.waitUntil(putTask);
+        else await putTask;
+      } catch {
+        // ignore cache API errors
+      }
     }
-    return textResponse(svg, "image/svg+xml; charset=utf-8", 200, {
-      cacheControl: `public, max-age=${BADGE_CACHE_TTL_SEC}`,
-      allowFraming: true,
-      publicCors: true,
-    });
+    return resp;
   }
 
   // --- HTML Pages ---
@@ -326,7 +397,15 @@ export async function handleRequest(request, env, ctx = {}, opts = {}) {
       getStats(env.DB),
       getAllSettings(env.DB),
     ]);
-    return htmlResponse(renderHomePage({ baseUrl, recentScans, stats, settings }));
+    return htmlResponse(
+      renderHomePage({
+        baseUrl,
+        recentScans,
+        stats,
+        settings,
+        turnstileSiteKey: getTurnstileSiteKey(env),
+      })
+    );
   }
 
   const reportMatch = path.match(/^\/r\/([^/]+)$/);
@@ -345,7 +424,16 @@ export async function handleRequest(request, env, ctx = {}, opts = {}) {
       getAllSettings(env.DB),
     ]);
     const isPrint = url.searchParams.get("print") === "1";
-    return htmlResponse(renderReportPage({ baseUrl, scan, history, isPrint, settings }));
+    return htmlResponse(
+      renderReportPage({
+        baseUrl,
+        scan,
+        history,
+        isPrint,
+        settings,
+        turnstileSiteKey: getTurnstileSiteKey(env),
+      })
+    );
   }
 
   if (method === "GET" && path === "/directory") {
@@ -430,16 +518,85 @@ export async function handleRequest(request, env, ctx = {}, opts = {}) {
         );
       }
     } else if (!opts.isInternal) {
-      rateLimitInfo = await checkIpRateLimit(request, env);
+      const settings = await getAllSettings(env.DB);
+      const turnstileEnabled = Boolean(getTurnstileSiteKey(env));
+      if (turnstileEnabled) {
+        const hasTokenField =
+          Object.prototype.hasOwnProperty.call(body, "turnstileToken") ||
+          Object.prototype.hasOwnProperty.call(body, "cf-turnstile-response");
+        const isBrowserRequest = Boolean(
+          request.headers.get("Origin") ||
+            request.headers.get("Referer") ||
+            request.headers.get("Sec-Fetch-Mode")
+        );
+        const requireAll =
+          String(settings.require_turnstile_all || "").toLowerCase() === "true";
+
+        if (hasTokenField || isBrowserRequest || requireAll) {
+          const token = body.turnstileToken ?? body["cf-turnstile-response"] ?? "";
+          const verify = await verifyTurnstileToken({
+            token,
+            secret: String(env.TURNSTILE_SECRET),
+            remoteIp: getClientIp(request),
+            expectedAction: "scan",
+            expectedHostnames: parseExpectedHostnames(env, baseUrl),
+            fetcher: opts.turnstileFetcher || fetch,
+          });
+          if (!verify.ok) {
+            return jsonResponse(
+              {
+                ok: false,
+                error: "Human verification failed. Please retry.",
+                code: "TURNSTILE_FAILED",
+              },
+              403
+            );
+          }
+        }
+      }
+
+      rateLimitInfo = await checkAnonymousQuotas(request, env, settings);
       if (!rateLimitInfo.allowed) {
+        const errorMsg =
+          rateLimitInfo.reason === "global"
+            ? `Daily anonymous scan capacity reached. Get a Pro API key at ${baseUrl}/pricing for priority scans.`
+            : `Free tier limit reached (${FREE_DAILY_SCAN_LIMIT} scans per 24h). Get a Pro API key at ${baseUrl}/pricing.`;
         return jsonResponse(
           {
             ok: false,
-            error: `Free tier limit reached (${FREE_DAILY_SCAN_LIMIT} scans per 24h). Get a Pro API key at ${baseUrl}/pricing.`,
+            error: errorMsg,
             code: "RATE_LIMITED",
           },
           429
         );
+      }
+
+      // 5-minute anonymous scan dedupe (0 outbound fetches, 0 duplicate D1 rows)
+      if (body.fresh !== true) {
+        const recent = await getLatestScanByDomain(env.DB, normalized.domain);
+        if (recent?.scannedAt) {
+          const ageMs = Date.now() - Date.parse(recent.scannedAt);
+          if (Number.isFinite(ageMs) && ageMs >= 0 && ageMs < ANON_DEDUPE_WINDOW_MS) {
+            return jsonResponse({
+              ok: true,
+              cached: true,
+              id: recent.id,
+              domain: recent.domain,
+              url: recent.url,
+              score: recent.score,
+              grade: recent.grade,
+              breakdown: recent.breakdown,
+              bots: recent.bots,
+              checks: recent.checks,
+              issues: recent.issues,
+              generated: recent.generated,
+              scannedAt: recent.scannedAt,
+              reportUrl: `${baseUrl}/r/${encodeURIComponent(recent.domain)}`,
+              badgeUrl: `${baseUrl}/badge/${encodeURIComponent(recent.domain)}.svg`,
+              remainingFreeScans: rateLimitInfo.remaining,
+            });
+          }
+        }
       }
     }
 
@@ -467,10 +624,6 @@ export async function handleRequest(request, env, ctx = {}, opts = {}) {
 
     const isPublic = body.isPublic === false ? false : true;
     const saved = await saveScan(env.DB, scan, { isPublic });
-
-    if (env?.KV) {
-      await env.KV.delete(`cr:badge:${scan.domain}`);
-    }
 
     return jsonResponse({
       ok: true,

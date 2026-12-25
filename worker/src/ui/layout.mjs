@@ -901,6 +901,7 @@ export function crRenderLayout({
   activeNav = '',
   isPrint = false,
   noIndex = false,
+  extraHeadHtml = '',
   bodyHtml = '',
   scriptJs = '',
 }) {
@@ -945,6 +946,7 @@ export function crRenderLayout({
   <link href="https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600;700&family=Plus+Jakarta+Sans:wght@500;600;700;800&display=swap" rel="stylesheet">
   <style>${crBaseStyles()}</style>
   ${jsonLdTag}
+  ${extraHeadHtml}
 </head>
 <body class="${isPrint ? 'is-print' : ''}">
   ${printBar}

@@ -32,7 +32,12 @@ import {
   getApiKeyByHash,
   getLatestScanByDomain,
   getMonitorHistoryByDomain,
+  upsertSettings,
 } from "../src/db/queries.mjs";
+import {
+  parseExpectedHostnames,
+  verifyTurnstileToken,
+} from "../src/engine/turnstile.mjs";
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const SCHEMA_SQL = fs.readFileSync(
@@ -743,15 +748,14 @@ test("HTTP router handles public API, rate limit, hosted CDN, badges, admin auth
   const keyRow = await getApiKeyByHash(db, createdKey.keyHash);
   assert.equal(keyRow.status, "revoked");
 
-  // Rate limit: 5 free scans per 24h per IP, 6th returns 429
-  const rlKv = createKvMock();
-  const rlEnv = { ...env, KV: rlKv };
+  // D1 Rate limit (KV = undefined!): 5 free scans per 24h per IP, 6th returns 429
+  const rlEnv = { ...env, KV: undefined };
   for (let i = 0; i < 5; i++) {
     const r = await handleRequest(
       new Request("https://citeready.keenfolk1.workers.dev/api/v1/scan", {
         method: "POST",
         headers: { "Content-Type": "application/json", "CF-Connecting-IP": "198.51.100.77" },
-        body: JSON.stringify({ url: "https://citeready.keenfolk1.workers.dev" }),
+        body: JSON.stringify({ url: "https://citeready.keenfolk1.workers.dev", fresh: true }),
       }),
       rlEnv
     );
@@ -777,6 +781,309 @@ test("HTTP router handles public API, rate limit, hosted CDN, badges, admin auth
     rlEnv
   );
   assert.equal(ssrfRes.status, 400);
+
+  db.close();
+});
+
+// --- 9. Backend Hardening: D1 quotas, global cap, 5-min dedupe, badge ETag/304, zero KV, Turnstile ---
+test("hardening: D1 quotas, global circuit breaker, 5-min dedupe, badge ETag/304, zero KV writes, and cron prune", async () => {
+  const { handleRequest } = await import("../src/index.mjs");
+  const db = createD1Mock();
+  const forbidKv = {
+    async get() {
+      throw new Error("KV.get must NOT be called on scan/badge routes!");
+    },
+    async put() {
+      throw new Error("KV.put must NOT be called on scan/badge routes!");
+    },
+    async delete() {
+      throw new Error("KV.delete must NOT be called on scan/badge routes!");
+    },
+  };
+  const env = {
+    DB: db,
+    KV: forbidKv,
+    PUBLIC_BASE_URL: "https://citeready.keenfolk1.workers.dev",
+    ADMIN_TOKEN: "tok-hardening-test-1234567890",
+  };
+
+  let externalFetchCount = 0;
+  const mockFetcher = makeMockFetcher({
+    "https://dedupe.example/robots.txt": () => {
+      externalFetchCount++;
+      return new Response("User-agent: *\nAllow: /\n", { status: 200 });
+    },
+    "https://dedupe.example/": () => {
+      externalFetchCount++;
+      return new Response(richPageHtml("https://dedupe.example"), {
+        status: 200,
+        headers: { "content-type": "text/html" },
+      });
+    },
+  });
+
+  // 1st scan executes outbound fetch
+  const s1 = await handleRequest(
+    new Request("https://citeready.keenfolk1.workers.dev/api/v1/scan", {
+      method: "POST",
+      headers: { "Content-Type": "application/json", "CF-Connecting-IP": "198.51.100.10" },
+      body: JSON.stringify({ url: "https://dedupe.example" }),
+    }),
+    env,
+    {},
+    { fetcher: mockFetcher }
+  );
+  assert.equal(s1.status, 200);
+  const j1 = await s1.json();
+  assert.equal(j1.cached, undefined);
+  const fetchesAfterFirst = externalFetchCount;
+  assert.ok(fetchesAfterFirst > 0);
+
+  // 2nd anon scan within 5 min returns cached: true with 0 extra fetches and 0 duplicate D1 rows
+  const s2 = await handleRequest(
+    new Request("https://citeready.keenfolk1.workers.dev/api/v1/scan", {
+      method: "POST",
+      headers: { "Content-Type": "application/json", "CF-Connecting-IP": "198.51.100.11" },
+      body: JSON.stringify({ url: "https://dedupe.example" }),
+    }),
+    env,
+    {},
+    { fetcher: mockFetcher }
+  );
+  assert.equal(s2.status, 200);
+  const j2 = await s2.json();
+  assert.equal(j2.cached, true);
+  assert.equal(j2.id, j1.id);
+  assert.equal(externalFetchCount, fetchesAfterFirst);
+  const scanCountRow = await db.prepare("SELECT COUNT(*) AS cnt FROM scans WHERE domain = ?").bind("dedupe.example").first();
+  assert.equal(Number(scanCountRow.cnt), 1);
+
+  // Badge returns ETag + stale-while-revalidate + 304 on If-None-Match (0 KV calls!)
+  const b1 = await handleRequest(new Request("https://citeready.keenfolk1.workers.dev/badge/dedupe.example.svg"), env);
+  assert.equal(b1.status, 200);
+  const etag = b1.headers.get("ETag");
+  assert.ok(etag && etag.startsWith('W/"cr-dedupe.example-'));
+  assert.match(b1.headers.get("Cache-Control") || "", /stale-while-revalidate=86400/);
+  assert.equal(b1.headers.get("Access-Control-Allow-Origin"), "*");
+  const b2 = await handleRequest(
+    new Request("https://citeready.keenfolk1.workers.dev/badge/dedupe.example.svg", {
+      headers: { "If-None-Match": etag },
+    }),
+    env
+  );
+  assert.equal(b2.status, 304);
+  assert.equal(b2.headers.get("ETag"), etag);
+  assert.equal(b2.headers.get("Access-Control-Allow-Origin"), "*");
+
+  // Global circuit breaker: anon_daily_cap = "2" (already 2 anon scans used above -> 3rd IP gets 429!)
+  await upsertSettings(db, { anon_daily_cap: "2" });
+  const capped = await handleRequest(
+    new Request("https://citeready.keenfolk1.workers.dev/api/v1/scan", {
+      method: "POST",
+      headers: { "Content-Type": "application/json", "CF-Connecting-IP": "198.51.100.12" },
+      body: JSON.stringify({ url: "https://dedupe.example" }),
+    }),
+    env,
+    {},
+    { fetcher: mockFetcher }
+  );
+  assert.equal(capped.status, 429);
+
+  // Pro Bearer key bypasses global anonymous circuit breaker!
+  const proKey = await provisionApiKey(db, { email: "vip@example.com", plan: "pro" });
+  const proScan = await handleRequest(
+    new Request("https://citeready.keenfolk1.workers.dev/api/v1/scan", {
+      method: "POST",
+      headers: {
+        "Content-Type": "application/json",
+        Authorization: `Bearer ${proKey.apiKey}`,
+      },
+      body: JSON.stringify({ url: "https://dedupe.example" }),
+    }),
+    env,
+    {},
+    { fetcher: mockFetcher }
+  );
+  assert.equal(proScan.status, 200);
+
+  // Cron prunes rate_limits older than 3 days
+  await db.prepare("INSERT INTO rate_limits (bucket, day, count) VALUES (?, ?, ?)").bind("ip:old", "2020-01-01", 3).run();
+  const cronRes = await runScheduledMonitors(env, { fetcher: mockFetcher });
+  assert.equal(cronRes.prunedRateLimits, 1);
+  const oldRow = await db.prepare("SELECT count FROM rate_limits WHERE bucket = ?").bind("ip:old").first();
+  assert.equal(oldRow, null);
+
+  db.close();
+});
+
+test("hardening: Turnstile verification fail-closed, browser/CLI/require_turnstile_all/Bearer matrix", async () => {
+  const { handleRequest } = await import("../src/index.mjs");
+  const db = createD1Mock();
+  const env = {
+    DB: db,
+    PUBLIC_BASE_URL: "https://citeready.keenfolk1.workers.dev",
+    ADMIN_TOKEN: "tok-turnstile-test",
+    TURNSTILE_SITE_KEY: "0x4AAAAAAA_test_sitekey",
+    TURNSTILE_SECRET: "0x4AAAAAAA_test_secret",
+  };
+
+  // parseExpectedHostnames never auto-adds localhost/127.0.0.1
+  const hosts = parseExpectedHostnames({}, "https://citeready.keenfolk1.workers.dev");
+  assert.deepEqual(Array.from(hosts), ["citeready.keenfolk1.workers.dev"]);
+  assert.equal(hosts.has("localhost"), false);
+  assert.equal(hosts.has("127.0.0.1"), false);
+
+  // Unit check: invalid token / empty hosts / network error fail closed
+  assert.equal((await verifyTurnstileToken({ token: "", secret: "s", expectedHostnames: hosts })).ok, false);
+  assert.equal((await verifyTurnstileToken({ token: "a".repeat(2049), secret: "s", expectedHostnames: hosts })).ok, false);
+  assert.equal((await verifyTurnstileToken({ token: "tok", secret: "s", expectedHostnames: new Set() })).ok, false);
+  assert.equal(
+    (
+      await verifyTurnstileToken({
+        token: "tok",
+        secret: "s",
+        expectedHostnames: hosts,
+        fetcher: () => {
+          throw new Error("boom");
+        },
+      })
+    ).ok,
+    false
+  );
+
+  let siteverifyResponse = { success: true, action: "scan", hostname: "citeready.keenfolk1.workers.dev" };
+  const turnstileFetcher = async (url, init) => {
+    assert.equal(url, "https://challenges.cloudflare.com/turnstile/v0/siteverify");
+    assert.equal(init.method, "POST");
+    return new Response(JSON.stringify(siteverifyResponse), {
+      status: 200,
+      headers: { "content-type": "application/json" },
+    });
+  };
+
+  const scanBody = JSON.stringify({ url: "https://citeready.keenfolk1.workers.dev" });
+
+  // 1. Browser Origin header without token -> 403 TURNSTILE_FAILED
+  const noTok = await handleRequest(
+    new Request("https://citeready.keenfolk1.workers.dev/api/v1/scan", {
+      method: "POST",
+      headers: {
+        "Content-Type": "application/json",
+        Origin: "https://citeready.keenfolk1.workers.dev",
+        "CF-Connecting-IP": "198.51.100.20",
+      },
+      body: scanBody,
+    }),
+    env,
+    {},
+    { turnstileFetcher }
+  );
+  assert.equal(noTok.status, 403);
+  assert.equal((await noTok.json()).code, "TURNSTILE_FAILED");
+
+  // 2. Invalid token -> 403
+  siteverifyResponse = { success: false, "error-codes": ["invalid-input-response"] };
+  const badTok = await handleRequest(
+    new Request("https://citeready.keenfolk1.workers.dev/api/v1/scan", {
+      method: "POST",
+      headers: { "Content-Type": "application/json", "CF-Connecting-IP": "198.51.100.20" },
+      body: JSON.stringify({ url: "https://citeready.keenfolk1.workers.dev", turnstileToken: "bad" }),
+    }),
+    env,
+    {},
+    { turnstileFetcher }
+  );
+  assert.equal(badTok.status, 403);
+
+  // 3. Wrong action -> 403
+  siteverifyResponse = { success: true, action: "login", hostname: "citeready.keenfolk1.workers.dev" };
+  const badAction = await handleRequest(
+    new Request("https://citeready.keenfolk1.workers.dev/api/v1/scan", {
+      method: "POST",
+      headers: { "Content-Type": "application/json", "CF-Connecting-IP": "198.51.100.20" },
+      body: JSON.stringify({ url: "https://citeready.keenfolk1.workers.dev", turnstileToken: "tok" }),
+    }),
+    env,
+    {},
+    { turnstileFetcher }
+  );
+  assert.equal(badAction.status, 403);
+
+  // 4. Wrong hostname -> 403
+  siteverifyResponse = { success: true, action: "scan", hostname: "evil.example" };
+  const badHost = await handleRequest(
+    new Request("https://citeready.keenfolk1.workers.dev/api/v1/scan", {
+      method: "POST",
+      headers: { "Content-Type": "application/json", "CF-Connecting-IP": "198.51.100.20" },
+      body: JSON.stringify({ url: "https://citeready.keenfolk1.workers.dev", turnstileToken: "tok" }),
+    }),
+    env,
+    {},
+    { turnstileFetcher }
+  );
+  assert.equal(badHost.status, 403);
+
+  // 5. Valid token -> 200
+  siteverifyResponse = { success: true, action: "scan", hostname: "citeready.keenfolk1.workers.dev" };
+  const validTok = await handleRequest(
+    new Request("https://citeready.keenfolk1.workers.dev/api/v1/scan", {
+      method: "POST",
+      headers: {
+        "Content-Type": "application/json",
+        Origin: "https://citeready.keenfolk1.workers.dev",
+        "CF-Connecting-IP": "198.51.100.20",
+      },
+      body: JSON.stringify({ url: "https://citeready.keenfolk1.workers.dev", turnstileToken: "valid-tok" }),
+    }),
+    env,
+    {},
+    { turnstileFetcher }
+  );
+  assert.equal(validTok.status, 200);
+
+  // 6. CLI request (no Origin/Referer/Sec-Fetch-Mode, no token field) -> 200
+  const cliOk = await handleRequest(
+    new Request("https://citeready.keenfolk1.workers.dev/api/v1/scan", {
+      method: "POST",
+      headers: { "Content-Type": "application/json", "CF-Connecting-IP": "198.51.100.21" },
+      body: scanBody,
+    }),
+    env,
+    {},
+    { turnstileFetcher }
+  );
+  assert.equal(cliOk.status, 200);
+
+  // 7. require_turnstile_all = "true" blocks CLI -> 403 while Pro Bearer still returns 200
+  await upsertSettings(db, { require_turnstile_all: "true" });
+  const cliBlocked = await handleRequest(
+    new Request("https://citeready.keenfolk1.workers.dev/api/v1/scan", {
+      method: "POST",
+      headers: { "Content-Type": "application/json", "CF-Connecting-IP": "198.51.100.22" },
+      body: scanBody,
+    }),
+    env,
+    {},
+    { turnstileFetcher }
+  );
+  assert.equal(cliBlocked.status, 403);
+
+  const proKey = await provisionApiKey(db, { email: "ci@example.com", plan: "pro" });
+  const bearerBypass = await handleRequest(
+    new Request("https://citeready.keenfolk1.workers.dev/api/v1/scan", {
+      method: "POST",
+      headers: {
+        "Content-Type": "application/json",
+        Origin: "https://citeready.keenfolk1.workers.dev",
+        Authorization: `Bearer ${proKey.apiKey}`,
+      },
+      body: scanBody,
+    }),
+    env,
+    {},
+    { turnstileFetcher }
+  );
+  assert.equal(bearerBypass.status, 200);
 
   db.close();
 });

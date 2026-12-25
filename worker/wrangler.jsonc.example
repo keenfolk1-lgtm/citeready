@@ -4,7 +4,9 @@
   "compatibility_date": "2026-01-01",
   "workers_dev": true,
   "vars": {
-    "PUBLIC_BASE_URL": "https://citeready.keenfolk1.workers.dev"
+    "PUBLIC_BASE_URL": "https://citeready.keenfolk1.workers.dev",
+    "TURNSTILE_SITE_KEY": "",
+    "TURNSTILE_HOSTNAMES": "citeready.keenfolk1.workers.dev"
   },
   "d1_databases": [
     {

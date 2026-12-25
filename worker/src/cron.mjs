@@ -5,6 +5,7 @@ import { validateWebhookUrl } from "./engine/ssrf.mjs";
 import {
   getActiveMonitors,
   getLatestScanByDomain,
+  pruneOldRateLimits,
   recordMonitorHistory,
   saveScan,
   updateMonitorCheck,
@@ -134,6 +135,9 @@ export async function runScheduledMonitors(env, options = {}) {
       });
     }
   }
+
+  const cutoffDate = new Date(Date.now() - 3 * 86_400_000).toISOString().slice(0, 10);
+  summary.prunedRateLimits = await pruneOldRateLimits(env.DB, cutoffDate);
 
   return summary;
 }

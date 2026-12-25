@@ -8,6 +8,7 @@ import {
   escAttr,
   escHtml,
   safeBaseUrl,
+  safeJsonForScript,
   uiFmtDate,
   uiFmtNum,
   uiGradeBadgeClass,
@@ -17,8 +18,12 @@ import {
 } from './escape.mjs';
 import { crRenderLayout } from './layout.mjs';
 
-export function renderHomePage({ baseUrl, recentScans = [], stats = {}, settings = {} } = {}) {
+export function renderHomePage({ baseUrl, recentScans = [], stats = {}, settings = {}, turnstileSiteKey = '' } = {}) {
   const safeBase = safeBaseUrl(baseUrl);
+  const tsSiteKey = String(turnstileSiteKey || '').trim();
+  const extraHeadHtml = tsSiteKey
+    ? '<script src="https://challenges.cloudflare.com/turnstile/v0/api.js?render=explicit" async defer></script>'
+    : '';
   const st = uiNormalizeStats(stats);
   const normalizedScans = (Array.isArray(recentScans) ? recentScans : [])
     .map(uiNormalizeScan)
@@ -122,6 +127,7 @@ export function renderHomePage({ baseUrl, recentScans = [], stats = {}, settings
         </button>
       </form>
     </div>
+    ${tsSiteKey ? `<div id="crTurnstileHome" data-sitekey="${escAttr(tsSiteKey)}" style="margin-top:12px;display:flex;justify-content:center"></div>` : ''}
     <div class="cr-scan-examples">
       <span>Try live:</span>
       <button type="button" class="cr-chip-btn" data-try-url="${escAttr(safeBase)}">CiteReady (self)</button>
@@ -292,6 +298,53 @@ export function renderHomePage({ baseUrl, recentScans = [], stats = {}, settings
   var resSec = document.getElementById('crResultSection');
   var resCard = document.getElementById('crResultCard');
   var currentArtifacts = {};
+  var tsSiteKey = ${safeJsonForScript(tsSiteKey)};
+  var tsWidgetId = null;
+  var tsToken = '';
+
+  function initTurnstile() {
+    if (!tsSiteKey) return;
+    var container = document.getElementById('crTurnstileHome');
+    if (!container) return;
+    var tries = 0;
+    function tryRender() {
+      if (tsWidgetId !== null) return;
+      if (window.turnstile && typeof window.turnstile.render === 'function') {
+        tsWidgetId = window.turnstile.render('#crTurnstileHome', {
+          sitekey: tsSiteKey,
+          action: 'scan',
+          theme: 'dark',
+          callback: function (tok) { tsToken = tok || ''; },
+          'expired-callback': function () { tsToken = ''; },
+          'error-callback': function () { tsToken = ''; }
+        });
+        return;
+      }
+      if (++tries < 84) setTimeout(tryRender, 120);
+    }
+    tryRender();
+  }
+  function waitForTurnstileToken(maxMs) {
+    return new Promise(function (resolve) {
+      if (tsToken) { resolve(tsToken); return; }
+      var waited = 0;
+      var step = 150;
+      function poll() {
+        if (tsToken || waited >= maxMs) { resolve(tsToken); return; }
+        waited += step;
+        setTimeout(poll, step);
+      }
+      setTimeout(poll, step);
+    });
+  }
+  function resetTurnstile() {
+    if (!tsSiteKey) return;
+    tsToken = '';
+    if (window.turnstile && tsWidgetId !== null) {
+      try { window.turnstile.reset(tsWidgetId); } catch (e) {}
+    }
+  }
+  initTurnstile();
 
   function esc(v) {
     return String(v == null ? '' : v)
@@ -465,12 +518,24 @@ export function renderHomePage({ baseUrl, recentScans = [], stats = {}, settings
     var target = String(rawUrl || '').trim();
     if (!target) { showErr('Please enter a valid domain or URL.'); return; }
     if (!/^https?:\\/\\//i.test(target)) target = 'https://' + target;
+    var usedTurnstile = false;
     setLoading(true);
     try {
+      var payload = { url: target };
+      if (tsSiteKey) {
+        usedTurnstile = true;
+        initTurnstile();
+        var tok = await waitForTurnstileToken(3000);
+        if (!tok) {
+          showErr('Please complete the human verification check below and try again.');
+          return;
+        }
+        payload.turnstileToken = tok;
+      }
       var res = await fetch('/api/v1/scan', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ url: target })
+        body: JSON.stringify(payload)
       });
       var data = await res.json().catch(function () { return {}; });
       if (!res.ok) {
@@ -481,6 +546,7 @@ export function renderHomePage({ baseUrl, recentScans = [], stats = {}, settings
     } catch (e) {
       showErr('Network error while contacting the CiteReady scanner. Please try again.');
     } finally {
+      if (usedTurnstile) resetTurnstile();
       setLoading(false);
     }
   }
@@ -510,6 +576,7 @@ export function renderHomePage({ baseUrl, recentScans = [], stats = {}, settings
     ogType: 'website',
     jsonLd,
     activeNav: 'home',
+    extraHeadHtml,
     bodyHtml,
     scriptJs,
   });
