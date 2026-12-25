@@ -1,0 +1,22 @@
+# Secrets & local environment
+.env
+.env*
+*.local
+*.secret
+*.secret*
+worker/wrangler.jsonc
+
+# Dependencies & build output
+node_modules/
+worker/dist/
+worker/.wrangler/
+
+# Outreach & internal coordination
+outreach_output/
+board/
+SWARM_BOARD.md
+
+# OS / logs
+.DS_Store
+Thumbs.db
+*.log

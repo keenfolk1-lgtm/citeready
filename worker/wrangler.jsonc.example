@@ -1,0 +1,25 @@
+{
+  "name": "citeready",
+  "main": "dist/worker.mjs",
+  "compatibility_date": "2026-01-01",
+  "workers_dev": true,
+  "vars": {
+    "PUBLIC_BASE_URL": "https://citeready.keenfolk1.workers.dev"
+  },
+  "d1_databases": [
+    {
+      "binding": "DB",
+      "database_name": "citeready-db",
+      "database_id": "<REPLACE_WITH_D1_DATABASE_ID>"
+    }
+  ],
+  "kv_namespaces": [
+    {
+      "binding": "KV",
+      "id": "<REPLACE_WITH_KV_NAMESPACE_ID>"
+    }
+  ],
+  "triggers": {
+    "crons": ["0 6 * * *"]
+  }
+}

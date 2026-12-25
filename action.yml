@@ -1,0 +1,119 @@
+name: 'CiteReady AI Search Audit'
+description: 'Audit a website for AI Search (GEO) & llms.txt readiness and fail CI if score falls below a threshold.'
+author: 'CiteReady'
+
+branding:
+  icon: 'search'
+  color: 'blue'
+
+inputs:
+  url:
+    description: 'Public URL or domain to audit (e.g. https://example.com)'
+    required: true
+  min-score:
+    description: 'Minimum passing CiteReady score (0-100)'
+    required: false
+    default: '70'
+  api-key:
+    description: 'Optional CiteReady Pro/Agency API key'
+    required: false
+    default: ''
+  api-base:
+    description: 'CiteReady API base URL'
+    required: false
+    default: 'https://citeready.keenfolk1.workers.dev'
+
+outputs:
+  score:
+    description: 'Numeric GEO readiness score (0-100)'
+    value: ${{ steps.audit.outputs.score }}
+  grade:
+    description: 'Letter grade (A+ through F)'
+    value: ${{ steps.audit.outputs.grade }}
+  report-url:
+    description: 'Public CiteReady report URL'
+    value: ${{ steps.audit.outputs.report-url }}
+
+runs:
+  using: 'composite'
+  steps:
+    - name: Setup Node.js
+      uses: actions/setup-node@v4
+      with:
+        node-version: '20'
+
+    - name: Run CiteReady GEO Audit
+      id: audit
+      shell: bash
+      env:
+        CR_ACTION_PATH: ${{ github.action_path }}
+        CR_URL: ${{ inputs.url }}
+        CR_MIN_SCORE: ${{ inputs.min-score }}
+        CR_API_KEY: ${{ inputs.api-key }}
+        CR_API_BASE: ${{ inputs.api-base }}
+      run: |
+        set -euo pipefail
+        ARGS=(scan "$CR_URL" --api "$CR_API_BASE" --json)
+        if [ -n "$CR_API_KEY" ]; then
+          ARGS+=(--key "$CR_API_KEY")
+        fi
+
+        TMP_JSON="$(mktemp)"
+        trap 'rm -f "$TMP_JSON"' EXIT
+        node "$CR_ACTION_PATH/cli/citeready.mjs" "${ARGS[@]}" > "$TMP_JSON"
+        export CR_JSON_FILE="$TMP_JSON"
+
+        node --input-type=module -e '
+          import fs from "node:fs";
+          const data = JSON.parse(fs.readFileSync(process.env.CR_JSON_FILE, "utf8") || "{}");
+          const scan = data.scan || data.report || data;
+          const base = (process.env.CR_API_BASE || "").replace(/\/+$/, "");
+          const rawUrl = process.env.CR_URL || "";
+          const fallbackDomain = rawUrl.replace(/^https?:\/\//i, "").split("/")[0];
+          const domain = String(scan.domain || fallbackDomain || "site").toLowerCase();
+          const score = Number.isFinite(Number(scan.score)) ? Number(scan.score) : 0;
+          const grade = String(scan.grade || "F");
+          const reportUrl = String(scan.reportUrl || `${base}/r/${encodeURIComponent(domain)}`);
+          const minScore = Number(process.env.CR_MIN_SCORE ?? 70);
+          const badgeUrl = `${base}/badge/${encodeURIComponent(domain)}.svg`;
+          const issues = Array.isArray(scan.issues) ? scan.issues.slice(0, 5) : [];
+
+          const clean = (v) => String(v ?? "").replace(/[\r\n]/g, "");
+          if (process.env.GITHUB_OUTPUT) {
+            const out = [
+              `score=${score}`,
+              `grade=${clean(grade)}`,
+              `report-url=${clean(reportUrl)}`,
+            ].join("\n") + "\n";
+            fs.appendFileSync(process.env.GITHUB_OUTPUT, out, "utf8");
+          }
+
+          if (process.env.GITHUB_STEP_SUMMARY) {
+            const status = score >= minScore ? "PASS" : "FAIL";
+            const issueLines = issues.length
+              ? issues.map((i) => `- **[${String(i.severity || "medium").toUpperCase()}]** ${String(i.title || i.code || "Issue")}${i.fix ? ` — ${String(i.fix)}` : ""}`).join("\n")
+              : "- No critical issues detected.";
+            const md = [
+              `## CiteReady AI Search Audit — ${domain}`,
+              ``,
+              `![CiteReady Score](${badgeUrl})`,
+              ``,
+              `| Metric | Value |`,
+              `| --- | --- |`,
+              `| Score | **${score}/100** (${grade}) |`,
+              `| Threshold | ${minScore}/100 (${status}) |`,
+              `| Full Report | [Open Report](${reportUrl}) |`,
+              ``,
+              `### Top Issues`,
+              issueLines,
+              ``,
+            ].join("\n");
+            fs.appendFileSync(process.env.GITHUB_STEP_SUMMARY, md, "utf8");
+          }
+
+          if (Number.isFinite(minScore) && score < minScore) {
+            console.error(`CiteReady score ${score}/100 is below minimum threshold ${minScore}/100.`);
+            process.exit(1);
+          }
+          console.log(`CiteReady PASS: ${domain} scored ${score}/100 (${grade}), report: ${reportUrl}`);
+        '

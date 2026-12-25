@@ -1,0 +1,40 @@
+{
+  "name": "citeready",
+  "version": "1.0.0",
+  "description": "AI Search (GEO) & llms.txt readiness scanner, fix generator, CLI, GitHub Action, and MCP server.",
+  "type": "module",
+  "license": "MIT",
+  "homepage": "https://citeready.keenfolk1.workers.dev",
+  "repository": {
+    "type": "git",
+    "url": "https://github.com/keenfolk1-lgtm/citeready.git"
+  },
+  "bugs": {
+    "url": "https://github.com/keenfolk1-lgtm/citeready/issues"
+  },
+  "bin": {
+    "citeready": "./cli/citeready.mjs"
+  },
+  "engines": {
+    "node": ">=18"
+  },
+  "keywords": [
+    "ai-search",
+    "geo",
+    "llms-txt",
+    "robots-txt",
+    "json-ld",
+    "mcp",
+    "github-action",
+    "cloudflare-workers",
+    "seo"
+  ],
+  "scripts": {
+    "test": "node --test tests/dist.test.mjs worker/tests/engine.test.mjs",
+    "test:dist": "node --test tests/dist.test.mjs",
+    "test:engine": "node --test worker/tests/engine.test.mjs",
+    "build:worker": "node worker/scripts/build_bundle.mjs",
+    "mcp": "node mcp/server.mjs",
+    "audit:leads": "node scripts/audit_leads.mjs"
+  }
+}
