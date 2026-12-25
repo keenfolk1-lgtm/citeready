@@ -1041,11 +1041,15 @@ test("hardening: Turnstile verification fail-closed, browser/CLI/require_turnsti
   );
   assert.equal(validTok.status, 200);
 
-  // 6. CLI request (no Origin/Referer/Sec-Fetch-Mode, no token field) -> 200
+  // 6. CLI request (no Origin/Referer/Sec-Fetch-Site, even with undici's Sec-Fetch-Mode: cors) -> 200
   const cliOk = await handleRequest(
     new Request("https://citeready.keenfolk1.workers.dev/api/v1/scan", {
       method: "POST",
-      headers: { "Content-Type": "application/json", "CF-Connecting-IP": "198.51.100.21" },
+      headers: {
+        "Content-Type": "application/json",
+        "Sec-Fetch-Mode": "cors",
+        "CF-Connecting-IP": "198.51.100.21",
+      },
       body: scanBody,
     }),
     env,
@@ -1053,6 +1057,24 @@ test("hardening: Turnstile verification fail-closed, browser/CLI/require_turnsti
     { turnstileFetcher }
   );
   assert.equal(cliOk.status, 200);
+
+  // 6b. Sec-Fetch-Site without Origin/Referer still treated as browser -> 403 TURNSTILE_FAILED
+  const secFetchSiteBlocked = await handleRequest(
+    new Request("https://citeready.keenfolk1.workers.dev/api/v1/scan", {
+      method: "POST",
+      headers: {
+        "Content-Type": "application/json",
+        "Sec-Fetch-Site": "same-origin",
+        "CF-Connecting-IP": "198.51.100.23",
+      },
+      body: scanBody,
+    }),
+    env,
+    {},
+    { turnstileFetcher }
+  );
+  assert.equal(secFetchSiteBlocked.status, 403);
+  assert.equal((await secFetchSiteBlocked.json()).code, "TURNSTILE_FAILED");
 
   // 7. require_turnstile_all = "true" blocks CLI -> 403 while Pro Bearer still returns 200
   await upsertSettings(db, { require_turnstile_all: "true" });

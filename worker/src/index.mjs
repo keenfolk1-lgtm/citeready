@@ -527,7 +527,7 @@ export async function handleRequest(request, env, ctx = {}, opts = {}) {
         const isBrowserRequest = Boolean(
           request.headers.get("Origin") ||
             request.headers.get("Referer") ||
-            request.headers.get("Sec-Fetch-Mode")
+            request.headers.get("Sec-Fetch-Site")
         );
         const requireAll =
           String(settings.require_turnstile_all || "").toLowerCase() === "true";
